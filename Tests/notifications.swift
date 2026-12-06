@@ -124,6 +124,20 @@ private func testThreshold() {
     print("Passed window threshold checks: dark readings, slider minimum, rounding, persistence and notification.")
 }
 
+private func testTrackpadSetting() {
+    let defaults = LevelDefaults()
+    var notifications = 0
+    let model = Model(defaults: defaults, startObserving: false, settingsChanged: { notifications += 1 })
+    precondition(model.trackpadWakes && notifications == 0)  // a missing key means on
+    model.setTrackpadWakes(false)
+    precondition(!model.trackpadWakes && defaults.values[trackpadWakesKey] as? Bool == false && notifications == 1)
+    precondition(!Model(defaults: defaults, startObserving: false).trackpadWakes)
+    model.setTrackpadWakes(true)
+    precondition(model.trackpadWakes && defaults.values[trackpadWakesKey] as? Bool == true && notifications == 2)
+    precondition(Model(defaults: defaults, startObserving: false).trackpadWakes)
+    print("Passed window trackpad checks: default on, persistence and notification.")
+}
+
 private func testEnableError() {
     let defaults = LevelDefaults()
     let model = Model(defaults: defaults, startObserving: false)
@@ -146,6 +160,7 @@ enum NotificationTests {
         testUpdateRelaunch()
         testLevel()
         testThreshold()
+        testTrackpadSetting()
         testEnableError()
         let installed = ["--notify-update", "1.2.3", "--installed"]
         let available = ["--notify-update", "1.2.3", "--available"]

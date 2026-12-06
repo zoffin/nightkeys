@@ -38,6 +38,18 @@ AGENT_HEADERS := Sources/Agent/Updater.h Sources/Agent/DiagnosticLog.h
 APP_SRC   := Sources/App/NightKeysApp.swift
 BRIDGE    := Sources/App/NightKeysBridge
 
+# Upstream's updater would replace this fork with the next upstream release, so the app is built without it by
+# default: the updater job exits at once and the window has no update controls. Only `make UPDATES=1` builds it in;
+# any other value, including an empty one, leaves it out. The updater and agent test builds compile the updater;
+# release-logging-test checks the app as built with the current UPDATES value (by default without the updater).
+UPDATES ?= 0
+ifeq ($(UPDATES),1)
+AGENT_BUILD_SRC := $(AGENT_SRC)
+else
+UPDATE_FLAGS    := -DNIGHTKEYS_NO_UPDATES
+AGENT_BUILD_SRC := Sources/Agent/nightkeysd.m
+endif
+
 .PHONY: all test release-logging-test clean install uninstall signing-identity release-app dmg release updater-test-agent diagnostic FORCE
 
 all: $(APP)
@@ -50,7 +62,7 @@ FORCE:
 
 $(BUILD)/agent-build-mode: FORCE
 	@mkdir -p $(BUILD)
-	@if [ ! -f $@ ] || [ "$$(cat $@)" != "$(DIAGNOSTIC_LOG)" ]; then echo "$(DIAGNOSTIC_LOG)" > $@; fi
+	@if [ ! -f $@ ] || [ "$$(cat $@)" != "$(DIAGNOSTIC_LOG) $(UPDATES)" ]; then echo "$(DIAGNOSTIC_LOG) $(UPDATES)" > $@; fi
 
 signing-identity:
 	@if [ "$(SIGN_IDENTITY)" = "Local Code Signing" ]; then ./scripts/create-signing-identity.sh "$(SIGN_IDENTITY)"; fi
@@ -59,9 +71,9 @@ signing-identity:
 $(APP): $(AGENT_SRC) $(AGENT_HEADERS) $(APP_SRC) $(BRIDGE).h $(BRIDGE).m Resources/Info.plist Resources/$(AGENT_ID).plist Resources/$(UPDATER_ID).plist $(wildcard Resources/AppIcon.icns) $(BUILD)/agent-build-mode Makefile | signing-identity
 	rm -rf $(STAGE)
 	mkdir -p $(BUILD)/module-cache $(CONTENTS)/MacOS $(CONTENTS)/Resources $(CONTENTS)/Library/LaunchAgents
-	clang $(CFLAGS) $(AGENT_DIAGNOSTIC_FLAGS) -framework AppKit -framework Foundation -framework IOKit -framework Security $(AGENT_SRC) -o $(CONTENTS)/MacOS/nightkeysd
+	clang $(CFLAGS) $(AGENT_DIAGNOSTIC_FLAGS) $(UPDATE_FLAGS) -framework AppKit -framework Foundation -framework IOKit -framework Security $(AGENT_BUILD_SRC) -o $(CONTENTS)/MacOS/nightkeysd
 	clang $(CFLAGS) -c $(BRIDGE).m -o $(BUILD)/NightKeysBridge.o
-	swiftc -O -warnings-as-errors -module-cache-path $(BUILD)/module-cache -swift-version 5 -parse-as-library -target $(ARCH)-apple-macos$(MIN_OS) -import-objc-header $(BRIDGE).h \
+	swiftc -O -warnings-as-errors -module-cache-path $(BUILD)/module-cache -swift-version 5 -parse-as-library -target $(ARCH)-apple-macos$(MIN_OS) -import-objc-header $(BRIDGE).h $(UPDATE_FLAGS) \
 		$(APP_SRC) $(BUILD)/NightKeysBridge.o -o $(CONTENTS)/MacOS/NightKeys
 	sed -e 's/VERSION/$(VERSION)/' -e "s/BUILD_ID/$$(date +%Y%m%d%H%M%S)/" Resources/Info.plist > $(CONTENTS)/Info.plist
 ifeq ($(DIAGNOSTIC_LOG),1)

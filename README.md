@@ -1,44 +1,42 @@
 # NightKeys
 
-**Only your keys wake the keyboard light.**
+**Only your MacBook's own keyboard and trackpad wake the keyboard light.**
 
 <p align="center">
   <img src="docs/screenshot.png" width="572" alt="The NightKeys settings window">
 </p>
 
-A MacBook lights its keyboard for any input. If you use the trackpad in a dark room, like I do, the keys light up
-every time you scroll or move the pointer, and they stay lit as long as you keep using it. Turning the backlight off
-doesn't help either, because then it's dark when you do want to type.
+A MacBook lights its keyboard for any input, including an external keyboard, mouse or trackpad. If you use those in a
+dark room, the MacBook's keys light up every time you type elsewhere or move the pointer, and they stay lit as long
+as you keep going. Turning the backlight off doesn't help either, because then it's dark when you do want to type on
+the MacBook.
 
-NightKeys lights the keyboard **only when you type on the built-in keyboard**. Touching the trackpad, moving a mouse
-or typing on an external keyboard no longer wakes the light. When you stop typing, it goes off after the timeout set
-in **System Settings > Keyboard**.
+NightKeys lights the keyboard **only when you type on the built-in keyboard or touch the built-in trackpad**. Moving
+a mouse, using an external trackpad or typing on an external keyboard never wakes the light. Turn off **Trackpad also
+wakes the light** to make it keys only. When you stop, it goes off after the timeout set in
+**System Settings > Keyboard**.
 
 - Optionally stays off in bright rooms, using the ambient light sensor and a threshold you pick
 - Uses the timeout and low-light mode from **System Settings > Keyboard**, so changes show up in both places
 - Changes you make with the brightness keys, Control Center or System Settings while awake and unlocked are kept.
-  Display sleep and screen lock turn the light off until you type again.
-- About 3 MB of memory and no CPU while idle; it sleeps until you press a key (see [Footprint](#footprint))
+  Display sleep and screen lock turn the light off until you type or touch the trackpad again.
+- About 3 MB of memory and no CPU while idle; it sleeps until you press a key or touch the trackpad (see
+  [Footprint](#footprint))
 
 ## Requirements
 
 - A MacBook with a backlit built-in keyboard and Apple silicon
 - macOS 13 Ventura or later
+- Karabiner-Elements or a similar tool must not be set to modify the built-in keyboard: NightKeys cannot listen to a
+  keyboard that another tool has taken for itself.
 
 Tested on a 14-inch MacBook Pro (Apple silicon) with macOS 26.7.1 Tahoe.
 
 ## Install
 
-### Homebrew
-
-```sh
-brew install --cask fratayaydn/tap/nightkeys
-```
-
-### Download
-
-Download `NightKeys-<version>.dmg` from the [latest release](https://github.com/fratayaydn/nightkeys/releases/latest),
-open it and drag **NightKeys** to **Applications**. The app is signed with a Developer ID and notarized by Apple.
+This fork is built from source; see [Building from source](#building-from-source). Homebrew
+(`fratayaydn/tap/nightkeys`) and the upstream release downloads install the original author's build, which has the
+updater and no trackpad option.
 
 ### First run
 
@@ -57,6 +55,11 @@ again from Applications or Spotlight.
 | Brightness | NightKeys or macOS |
 | Stay off in bright rooms | macOS: "Adjust keyboard brightness in low light" |
 | Bright above (lux threshold) | NightKeys only |
+| Trackpad also wakes the light (on by default) | NightKeys only |
+
+Any touch on the built-in trackpad counts, so a finger resting on it keeps the light on until you lift it. NightKeys
+does not follow "Ignore built-in trackpad when mouse or wireless trackpad is present": with that setting on, touching
+the ignored trackpad still lights the keyboard unless you turn off **Trackpad also wakes the light**.
 
 The window shows the live reading of the light sensor. Press **Use as limit** in a room where the keyboard
 should no longer light up. The sensor sits behind the display bezel and reads low (a fully lit room is often
@@ -65,6 +68,10 @@ only about 10 lux), and the lid angle changes the reading noticeably, so calibra
 Turning off **Enable NightKeys** stops the background agent and hands the backlight back to macOS.
 
 ## Updates
+
+**This fork builds with updates turned off.** The updater installs the latest upstream release, which would replace
+this build and remove the trackpad setting. A default build's update job exits at once and the window shows no update
+controls. To build the updater back in, run `make UPDATES=1`; it then works as described below.
 
 By default, NightKeys asks GitHub for the latest release once a day and installs it if it's newer. At login, it
 checks only if about 20 hours have passed since the last check or macOS was updated.
@@ -81,16 +88,21 @@ you add `--greedy`.
 
 ## Footprint
 
-The background agent uses about 3 MB of memory and no CPU while idle. It doesn't poll: it only receives built-in
-keyboard events, so using the trackpad never wakes it. With automatic installs on, a separate, short daily update
-check contacts GitHub and then quits. The settings window runs only while it is open and quits when you close it.
+The background agent uses about 3 MB of memory and no CPU while idle. It doesn't poll: it only receives events from
+the built-in keyboard and, with **Trackpad also wakes the light** on, from the built-in trackpad. The trackpad sends
+events only while it is touched, up to about 125 per second, and each one briefly wakes the agent, which notes the
+time and goes back to sleep. Mice and external keyboards never wake it. In builds with the updater and automatic
+installs on, a separate, short daily update check contacts GitHub and then quits. The settings window runs only
+while it is open and quits when you close it.
 
 Measured on macOS 26.7.1 with `footprint` and `top`.
 
 ## Permissions
 
 NightKeys needs **Input Monitoring** to notice when a key on the built-in keyboard is pressed.
-It never records, stores or sends what you type; it only notes *that* a key was pressed.
+It never records, stores or sends what you type; it only notes *that* a key was pressed. The built-in trackpad is
+covered by the same Input Monitoring permission, and NightKeys never reads what the trackpad reports, only *that* it
+reported.
 
 macOS only re-checks this permission when a process starts, so NightKeys checks it each time its window opens.
 If you allow or remove it while the window is open, click **Check Again**.
@@ -98,13 +110,13 @@ If you allow or remove it while the window is open, click **Check Again**.
 ## How it works
 
 - `NightKeys.app/Contents/MacOS/nightkeysd` is a small background agent, registered as a login item through
-  `SMAppService`. It listens to the built-in keyboard only (`IOHIDManager` matching `Built-In`), so trackpad
-  events never reach it.
+  `SMAppService`. It listens to the built-in keyboard and, if enabled, the built-in trackpad only (`IOHIDManager`
+  matching `Built-In` through `IOPropertyMatch`), so mice, external trackpads and external keyboards are never opened.
 - It takes over the backlight through the private `CoreBrightness` framework: it suspends the system's idle
   dimming, turns the light on at your brightness when you type and off after the timeout. When it stops, it
   gives control back to macOS.
-- It reads the ambient light sensor through the private `DisplayServices` framework only while you type: when a
-  typing session starts and at most every 15 seconds during it, never on a timer.
+- It reads the ambient light sensor through the private `DisplayServices` framework only while you type or use the
+  trackpad: when a session starts and at most every 15 seconds during it, never on a timer.
 - `CoreBrightness` change notifications keep the timeout and low-light mode in sync with System Settings.
 - `NightKeys.app/Contents/MacOS/NightKeys` is the SwiftUI settings window. It runs only while open.
 - The agent watches its app bundle through the kernel's event queue (no polling): when the app is replaced by
@@ -118,13 +130,13 @@ break it. If that happens, please open an issue.
 Requires the Xcode Command Line Tools (`xcode-select --install`).
 
 ```sh
-git clone https://github.com/fratayaydn/nightkeys.git
+git clone <URL of this fork> nightkeys   # not the upstream fratayaydn/nightkeys repository
 cd nightkeys
 make install
 ```
 
-This builds `NightKeys.app`, copies it to `/Applications` and opens it. To update, pull and run `make install`
-again: settings, the permission and both login items are kept.
+This builds `NightKeys.app`, copies it to `/Applications` and opens it. To update, pull from this fork and run
+`make install` again: settings, the permission and both login items are kept.
 
 ### Code signing
 
@@ -161,7 +173,7 @@ Optionally remove NightKeys from **System Settings > Privacy & Security > Input 
 ```
 
 The update command checks now and follows the automatic install setting. Add `--install` to install a newer
-version even when automatic installation is off.
+version even when automatic installation is off. In builds without the updater (the default here) it does nothing.
 
 ## More small Mac apps
 

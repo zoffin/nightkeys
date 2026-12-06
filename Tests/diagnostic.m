@@ -76,6 +76,11 @@ int main(void) {
         testLockTyping();
         testKeyActivityCost();
         testHIDKeyRelease();
+        testBuiltInMatching();
+        testTrackpadActivity();
+        testTrackpadPreference();
+        testTrackpadListener();
+        testTrackpadInputStart();
         testSleepAndLock();
         testRetry();
         testWake(NO);
@@ -134,10 +139,23 @@ int main(void) {
         entries = diagnosticRead();
         assert(entries.count == 1 && gLevel == 0.375f);
         assert([entries[0][@"text"] isEqual:@"preferences Level=0.375"]);
+        // A session started from the trackpad is logged with its category.
+        gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_resume(gTimer);
+        gDisplayAsleep = NO;
+        gTrackpadWakes = YES;
+        endSession();
+        resetLog();
+        touchTrackpad(kIOReturnSuccess);
+        entries = diagnosticRead();
+        assert(gSession && [entries[0][@"text"] hasPrefix:@"key session start category=trackpad "]);
+        endSession();
+        dispatch_source_cancel(gTimer);
+        gTimer = nil;
         testRing();
         testReply();
         puts("Passed diagnostic checks: brightness class and reason, live display/lock values, restore action, preference level, "
-             "ring and request/reply.");
+             "trackpad session category, ring and request/reply.");
     }
     return 0;
 }

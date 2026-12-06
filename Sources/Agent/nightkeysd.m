@@ -1,9 +1,9 @@
-// nightkeysd: lights the keyboard backlight only when the built-in keyboard is used.
-// The trackpad, mouse and external keyboards are ignored. Optionally stays off in bright rooms.
+// nightkeysd: lights the keyboard backlight only when the built-in keyboard (and, if enabled, the built-in trackpad)
+// is used. Mice, external trackpads and external keyboards are ignored. Optionally stays off in bright rooms.
 // Event-driven: uses no CPU while idle (no polling).
 //
 // Settings that macOS already has are used directly, so System Settings > Keyboard and NightKeys.app stay in sync:
-//   - "Turn keyboard backlight off after inactivity"  -> how long the light stays on after the last key
+//   - "Turn keyboard backlight off after inactivity"  -> how long the light stays on after the last input
 //   - "Adjust keyboard brightness in low light"        -> stay off when the room is bright
 // CoreBrightness notifies us when these settings change. The level and lux threshold live in the
 // "io.github.fratayaydn.nightkeys" preferences domain; NightKeys.app posts SETTINGS_CHANGED_NOTIFICATION.
@@ -33,6 +33,7 @@ extern char **environ;
 // NightKeys settings (Level is also saved after manual macOS adjustments).
 #define KEY_LEVEL            CFSTR("Level")
 #define KEY_AMBIENT_LUX      CFSTR("AmbientThresholdLux")  // "bright" means above this
+#define KEY_TRACKPAD_WAKES   CFSTR("TrackpadWakesLight")   // missing = on
 #define DEFAULT_AMBIENT_LUX  3.0
 #define DEFAULT_TIMEOUT      10.0
 
@@ -93,6 +94,9 @@ static dispatch_source_t gManualTimer;
 static io_connect_t gPMRoot;
 static dispatch_source_t gBundleWatch;
 static char gExecutable[PATH_MAX];  // our path inside NightKeys.app, to see if a new copy replaced it
+static BOOL gTrackpadWakes = YES;   // "Trackpad also wakes the light" in NightKeys.app
+static BOOL gInputStarted;          // start() ran: only then may HID listeners exist
+static IOHIDManagerRef gTrackpadHID;
 
 #pragma mark - Settings and status
 
@@ -178,6 +182,19 @@ static double prefDouble(CFStringRef key, double fallback, double min, double ma
     return d < min ? min : d > max ? max : d;
 }
 
+static BOOL prefBool(CFStringRef key, BOOL fallback) {
+    CFPropertyListRef v = CFPreferencesCopyAppValue(key, PREFS_DOMAIN);
+    BOOL result = fallback;
+    if (v && CFGetTypeID(v) == CFBooleanGetTypeID()) result = CFBooleanGetValue(v);
+    else if (v && CFGetTypeID(v) == CFNumberGetTypeID()) {
+        double d = 0;
+        CFNumberGetValue(v, kCFNumberDoubleType, &d);
+        result = d != 0;
+    }
+    if (v) CFRelease(v);
+    return result;
+}
+
 // Until the window persists the migration, use the same fallback without writing preferences here.
 static float readLevel(void) {
     CFPropertyListRef value = CFPreferencesCopyAppValue(KEY_LEVEL, PREFS_DOMAIN);
@@ -202,6 +219,7 @@ static void loadSettings(void) {
     gLuxLimit = ambientThresholdLux(value);
     if (value) CFRelease(value);
     gLevel = gPreferencesLevel = readLevel();
+    gTrackpadWakes = prefBool(KEY_TRACKPAD_WAKES, YES);
     DIAG(@"preferences Level=%.3f", gLevel);
 }
 
@@ -220,6 +238,7 @@ static double ambientLux(void) {
 }
 
 static void systemSettingChanged(NSString *key, id value);
+static void updateTrackpadListener(void);
 
 static BOOL builtInKeyboardID(unsigned long long *keyboard) {
     for (NSNumber *n in [gClient copyKeyboardBacklightIDs]) {
@@ -319,6 +338,7 @@ static void startManualSession(float level, CFAbsoluteTime now) {
 static void settingsChanged(CFNotificationCenterRef c, void *observer, CFNotificationName name, const void *object, CFDictionaryRef info) {
     float previous = gLevel, previousPreference = gPreferencesLevel;
     loadSettings();
+    updateTrackpadListener();  // only starts or stops listening; never previews the light
     if (gPreferencesLevel == previousPreference) {
         gLevel = previous;
         return;
@@ -379,8 +399,8 @@ static void recheckAmbient(void) {
 
 static void keyActivity(void) {
     if (gDisplayAsleep) return;
-    // Per-key work while awake: one timestamp and one comparison. The light sensor is read when a typing session
-    // starts and at most every kLuxRecheckSeconds while it lasts, only on a key press: never on a timer.
+    // Per-event work (a key press or a trackpad frame) while awake: one timestamp and one comparison. The light sensor
+    // is read when a session starts and at most every kLuxRecheckSeconds while it lasts, only on input: never on a timer.
     gLastKey = CFAbsoluteTimeGetCurrent();
     if (gSession) {
         if (gLastKey - gLuxCheckedAt >= kLuxRecheckSeconds) recheckAmbient();
@@ -450,6 +470,16 @@ static void systemSettingChanged(NSString *key, id value) {
     }
 }
 
+// IOHIDDevice matching ignores a top-level Built-In key: {Built-In: YES} also selects USB keyboards and mice and
+// Karabiner's virtual devices. IOPropertyMatch makes IOKit compare it, so external devices are never opened.
+static NSDictionary *builtInDeviceMatching(uint32_t usagePage, uint32_t usage) {
+    return @{
+        @kIOHIDDeviceUsagePageKey: @(usagePage),
+        @kIOHIDDeviceUsageKey: @(usage),
+        @kIOPropertyMatchKey: @{ @kIOHIDBuiltInKey: @YES },
+    };
+}
+
 static void hidCallback(void *ctx, IOReturn result, void *sender, IOHIDValueRef value) {
     IOHIDElementRef el = IOHIDValueGetElement(value);
     uint32_t page = IOHIDElementGetUsagePage(el), usage = IOHIDElementGetUsage(el);
@@ -473,7 +503,58 @@ static void keyboardMatched(void *ctx, IOReturn result, void *sender, IOHIDDevic
 static void keyboardRemoved(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef device) {
     DIAG(@"built-in keyboard device removed");
 }
+
+static void trackpadMatched(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef device) {
+    DIAG(@"built-in trackpad device matched");
+}
+
+static void trackpadRemoved(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef device) {
+    DIAG(@"built-in trackpad device removed");
+}
 #endif
+
+// The built-in trackpad sends vendor-defined multitouch frames (report 2, up to 1759 bytes, about 125 per second)
+// only while something touches it. Their content is never read: any frame counts like a key press, so touching,
+// moving, clicking, scrolling and Force Touch all wake the light.
+static void trackpadReport(void *ctx, IOReturn result, void *sender, IOHIDReportType type,
+                           uint32_t reportID, uint8_t *report, CFIndex length) {
+    if (result != kIOReturnSuccess || !gTrackpadWakes) return;
+    DIAG_CATEGORY(@"trackpad");
+    keyActivity();
+}
+
+// Listen to the trackpad only while the setting is on, so with it off trackpad use costs nothing.
+static void updateTrackpadListener(void) {
+    if (!gInputStarted || gTrackpadWakes == (gTrackpadHID != NULL)) return;
+    if (gTrackpadHID) {
+        IOHIDManagerClose(gTrackpadHID, kIOHIDOptionsTypeNone);
+        IOHIDManagerUnscheduleFromRunLoop(gTrackpadHID, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+        CFRelease(gTrackpadHID);
+        gTrackpadHID = NULL;
+        DIAG(@"trackpad listener off");
+        return;
+    }
+    gTrackpadHID = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    IOHIDManagerSetDeviceMatching(gTrackpadHID,
+        (__bridge CFDictionaryRef)builtInDeviceMatching(kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse));
+    // Whole reports rather than element values: nothing is parsed or allocated per frame.
+    IOHIDManagerRegisterInputReportCallback(gTrackpadHID, trackpadReport, NULL);
+#ifdef NIGHTKEYS_DIAGNOSTIC_LOG
+    IOHIDManagerRegisterDeviceMatchingCallback(gTrackpadHID, trackpadMatched, NULL);
+    IOHIDManagerRegisterDeviceRemovalCallback(gTrackpadHID, trackpadRemoved, NULL);
+#endif
+    IOHIDManagerScheduleWithRunLoop(gTrackpadHID, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+    // Shared with macOS, never seized. A failure only loses trackpad wake; the keyboard keeps working.
+    IOReturn r = IOHIDManagerOpen(gTrackpadHID, kIOHIDOptionsTypeNone);
+    DIAG(@"trackpad listener on (open 0x%x)", r);
+    (void)r;
+}
+
+// Called by start() once input may be read: from here on the trackpad setting opens and closes the listener.
+static void startTrackpadInput(void) {
+    gInputStarted = YES;
+    updateTrackpadListener();
+}
 
 // After sleep the system may restore its own backlight state; take control back.
 static void backlightDidWake(void) {
@@ -664,6 +745,13 @@ static void recheckRequested(CFNotificationCenterRef c, void *observer, CFNotifi
     execv(path, args);
 }
 
+static void exitWithoutKeyboard(NSString *reason) {
+    publishStatus(YES, NO);
+    DIAG(@"%@", reason);
+    sleep(60);  // nothing to do on this Mac; avoid a fast launchd restart loop
+    exit(2);
+}
+
 // Everything that needs Input Monitoring: find the keyboard, listen to it and take over the backlight.
 static void start(void) {
     if (!dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW)) exit(2);
@@ -671,20 +759,12 @@ static void start(void) {
     if (!cls) exit(2);
     gClient = [cls new];
     BOOL found = builtInKeyboardID(&gKbd);
-    if (!found) {
-        publishStatus(YES, NO);
-        DIAG(@"no built-in backlit keyboard found");
-        sleep(60);  // nothing to do on this Mac; avoid a fast launchd restart loop
-        exit(2);
-    }
+    if (!found) exitWithoutKeyboard(@"no built-in backlit keyboard found");
 
-    // Listen to the built-in keyboard device only; the trackpad is a separate HID device, so its events never arrive.
+    // Listen to the built-in keyboard device only. The trackpad is a separate HID device with its own listener.
     IOHIDManagerRef hid = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-    IOHIDManagerSetDeviceMatching(hid, (__bridge CFDictionaryRef)@{
-        @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop),
-        @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Keyboard),
-        @kIOHIDBuiltInKey: @YES,
-    });
+    IOHIDManagerSetDeviceMatching(hid,
+        (__bridge CFDictionaryRef)builtInDeviceMatching(kHIDPage_GenericDesktop, kHIDUsage_GD_Keyboard));
     IOHIDManagerRegisterInputValueCallback(hid, hidCallback, NULL);
 #ifdef NIGHTKEYS_DIAGNOSTIC_LOG
     IOHIDManagerRegisterDeviceMatchingCallback(hid, keyboardMatched, NULL);
@@ -693,6 +773,9 @@ static void start(void) {
     IOHIDManagerScheduleWithRunLoop(hid, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
     IOReturn r = IOHIDManagerOpen(hid, kIOHIDOptionsTypeNone);
     if (r != kIOReturnSuccess) { DIAG(@"could not open keyboard (0x%x)", r); exit(1); }
+    // If no device matched, nothing would ever light the keyboard: treat it like a Mac without one.
+    NSSet *keyboards = CFBridgingRelease(IOHIDManagerCopyDevices(hid));
+    if (!keyboards.count) exitWithoutKeyboard(@"no built-in keyboard HID device matched");
 
     gDisplayAsleep = displayIsAsleep();
     gScreenLocked = screenIsLocked();
@@ -712,6 +795,7 @@ static void start(void) {
     dispatch_source_set_event_handler(gTimer, ^{ timerFired(); });
     dispatch_source_set_timer(gTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
     dispatch_resume(gTimer);
+    startTrackpadInput();
 
     // Preview the configured level at startup; turn off when the timeout passes.
     BOOL lit = setLevel(gLevel, kFadeInMs);
@@ -745,6 +829,9 @@ static void start(void) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "--update-check")) {
+#ifdef NIGHTKEYS_NO_UPDATES
+            return 0;  // this build never updates itself (make UPDATES=1 builds the updater in)
+#else
             BOOL force = NO, install = NO;
             for (int i = 2; i < argc; i++) {
                 if (!strcmp(argv[i], "--force")) force = YES;
@@ -752,6 +839,7 @@ int main(int argc, char **argv) {
                 else return 1;
             }
             return updaterRun(force, install);
+#endif
         }
 #ifdef NIGHTKEYS_DIAGNOSTIC_LOG
         if (argc > 1 && !strcmp(argv[1], "--log")) return diagnosticPrint();

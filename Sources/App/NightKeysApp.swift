@@ -93,6 +93,7 @@ let settingsChangedNotification = Notification.Name("io.github.fratayaydn.nightk
 let statusChangedNotification = Notification.Name("io.github.fratayaydn.nightkeys.StatusChanged")
 let verifyPermissionNotification = Notification.Name("io.github.fratayaydn.nightkeys.VerifyPermission")
 let thresholdKey = "AmbientThresholdLux"
+let trackpadWakesKey = "TrackpadWakesLight"  // missing means on
 let permissionKey = "StatusInputMonitoringGranted"
 let defaultThresholdLux = 3.0
 let minimumThresholdLux = 0.3
@@ -140,6 +141,7 @@ final class Model: ObservableObject {
     @Published var lowLightMode = true
     @Published var brightness = 0.5
     @Published var thresholdLux = defaultThresholdLux
+    @Published var trackpadWakes = true
     @Published var ambientLux = -1.0
     @Published var agentStatus = SMAppService.Status.notRegistered
     @Published var permissionGranted: Bool?
@@ -172,6 +174,7 @@ final class Model: ObservableObject {
         self.settingsChanged = settingsChanged
         hasKeyboard = startObserving && NTHasBacklitKeyboard()
         brightness = readLevel(from: defaults)
+        trackpadWakes = defaults.object(forKey: trackpadWakesKey) as? Bool ?? true
         installedVersion = version
         guard startObserving else { return }
         reregisterAfterUpdate()
@@ -351,6 +354,13 @@ final class Model: ObservableObject {
         settingsChanged()
     }
 
+    func setTrackpadWakes(_ on: Bool) {
+        trackpadWakes = on
+        defaults.set(on, forKey: trackpadWakesKey)
+        defaults.synchronize()
+        settingsChanged()
+    }
+
     var isEnabled: Bool { agentStatus == .enabled || agentStatus == .requiresApproval }
 
     func setAgentEnabled(_ on: Bool, setEnabled: (Bool) throws -> Void = setLoginItemsEnabled) {
@@ -390,13 +400,19 @@ struct ContentView: View {
                 // Two texts in a Form row label: macOS shows the second one as the row's grey description.
                 Toggle(isOn: Binding(get: { model.isEnabled }, set: { model.setAgentEnabled($0) })) {
                     Text("Enable NightKeys")
-                    Text("Lights the keyboard only when you type on the built-in keyboard. The trackpad, mice and external keyboards are ignored.")
+                    Text(model.trackpadWakes
+                         ? "Lights the keyboard when you type on the built-in keyboard or use the built-in trackpad. Mice, external trackpads and external keyboards are ignored."
+                         : "Lights the keyboard only when you type on the built-in keyboard. The trackpad, mice and external keyboards are ignored.")
                 }
                 statusRow
             }
 
             Group {
             Section("Light") {
+                Toggle(isOn: Binding(get: { model.trackpadWakes }, set: { model.setTrackpadWakes($0) })) {
+                    Text("Trackpad also wakes the light")
+                    Text("Touching the built-in trackpad lights the keyboard like a key press. Mice and external trackpads never do.")
+                }
                 Picker("Turn off after", selection: Binding(get: { model.idleDimTime }, set: { model.setIdleDimTime($0) })) {
                     ForEach(timeoutChoices, id: \.seconds) { Text($0.label).tag($0.seconds) }
                     if !timeoutChoices.contains(where: { $0.seconds == model.idleDimTime }) {
@@ -458,6 +474,12 @@ struct ContentView: View {
             .disabled(!model.isEnabled)
             .opacity(model.isEnabled ? 1 : 0.45)
 
+            #if NIGHTKEYS_NO_UPDATES
+            // Built without the updater (see the Makefile): no path to install an upstream release over this build.
+            Section("Updates") {
+                Text("Version \(model.installedVersion). Updates are turned off in this build.")
+            }
+            #else
             Section("Updates") {
                 Toggle(isOn: Binding(get: { model.automaticUpdates }, set: { model.setAutomaticUpdates($0) })) {
                     Text("Install updates automatically")
@@ -475,6 +497,7 @@ struct ContentView: View {
                         .disabled(model.checkingUpdates)
                 }
             }
+            #endif
         }
         .formStyle(.grouped)
         .frame(width: 460)
@@ -505,8 +528,8 @@ struct ContentView: View {
         case .enabled:
             StatusRow(symbol: "checkmark.circle.fill", color: .green, title: "NightKeys Is On",
                       detail: model.idleDimTime > 0
-                          ? "The keyboard lights up when you type and turns off \(timeoutPhrase(model.idleDimTime)) after the last key."
-                          : "The keyboard lights up when you type and stays on.")
+                          ? "The keyboard lights up when you type\(model.trackpadWakes ? " or use the trackpad" : "") and turns off \(timeoutPhrase(model.idleDimTime)) after \(model.trackpadWakes ? "you stop" : "the last key")."
+                          : "The keyboard lights up when you type\(model.trackpadWakes ? " or use the trackpad" : "") and stays on.")
         case .requiresApproval:
             StatusRow(symbol: "exclamationmark.triangle.fill", color: .yellow,
                       title: "Approval Required",

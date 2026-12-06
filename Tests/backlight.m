@@ -3,6 +3,9 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/hid/IOHIDValue.h>
+#import <IOKit/hid/IOHIDManager.h>
+#import <IOKit/IOKitLib.h>
+#include <sys/sysctl.h>
 
 typedef struct { uint32_t page, usage; CFIndex value; } TestHIDValue;
 static IOHIDElementRef testValueElement(IOHIDValueRef value) { return (IOHIDElementRef)value; }
@@ -53,6 +56,44 @@ static void testPostNotification(CFNotificationCenterRef center, CFNotificationN
     }
     statusPublications++;
 }
+// HID listeners are never opened in tests: the manager calls are only recorded.
+static NSUInteger hidCreates, hidOpens, hidCloses, hidSchedules, hidUnschedules;
+static IOOptionBits hidOpenOptions;
+static NSDictionary *hidMatching;
+static IOHIDReportCallback hidReportCallback;
+static IOHIDManagerRef testHIDManagerCreate(CFAllocatorRef allocator, IOOptionBits options) {
+    hidCreates++;
+    return (IOHIDManagerRef)CFBridgingRetain([NSObject new]);
+}
+static void testHIDSetDeviceMatching(IOHIDManagerRef manager, CFDictionaryRef matching) {
+    hidMatching = [(__bridge NSDictionary *)matching copy];
+}
+static void testHIDRegisterReport(IOHIDManagerRef manager, IOHIDReportCallback callback, void *context) {
+    hidReportCallback = callback;
+}
+static void testHIDSchedule(IOHIDManagerRef manager, CFRunLoopRef runLoop, CFStringRef mode) { hidSchedules++; }
+static void testHIDUnschedule(IOHIDManagerRef manager, CFRunLoopRef runLoop, CFStringRef mode) { hidUnschedules++; }
+static IOReturn testHIDOpen(IOHIDManagerRef manager, IOOptionBits options) {
+    hidOpens++;
+    hidOpenOptions = options;
+    return kIOReturnSuccess;
+}
+static IOReturn testHIDClose(IOHIDManagerRef manager, IOOptionBits options) {
+    hidCloses++;
+    return kIOReturnSuccess;
+}
+#ifdef NIGHTKEYS_DIAGNOSTIC_LOG
+static void testHIDRegisterDevice(IOHIDManagerRef manager, IOHIDDeviceCallback callback, void *context) {}
+#define IOHIDManagerRegisterDeviceMatchingCallback testHIDRegisterDevice
+#define IOHIDManagerRegisterDeviceRemovalCallback testHIDRegisterDevice
+#endif
+#define IOHIDManagerCreate testHIDManagerCreate
+#define IOHIDManagerSetDeviceMatching testHIDSetDeviceMatching
+#define IOHIDManagerRegisterInputReportCallback testHIDRegisterReport
+#define IOHIDManagerScheduleWithRunLoop testHIDSchedule
+#define IOHIDManagerUnscheduleFromRunLoop testHIDUnschedule
+#define IOHIDManagerOpen testHIDOpen
+#define IOHIDManagerClose testHIDClose
 #define CFNotificationCenterPostNotification testPostNotification
 #define CFPreferencesCopyAppValue testCopyAppValue
 #define CFPreferencesAppSynchronize testSynchronize
@@ -626,6 +667,183 @@ static void testHIDKeyRelease(void) {
     gTimer = nil;
 }
 
+static void testBuiltInMatching(void) {
+    // A MacBook must have a built-in keyboard and trackpad to match; other Macs may have neither.
+    char model[256] = "";
+    size_t size = sizeof(model);
+    BOOL macBook = sysctlbyname("hw.model", model, &size, NULL, 0) == 0 && !strncmp(model, "MacBook", 7);
+    NSArray *external = @[@kIOHIDTransportUSBValue, @kIOHIDTransportBluetoothValue,
+                          @kIOHIDTransportBluetoothLowEnergyValue, @"Bluetooth Low Energy", @kIOHIDTransportVirtualValue];
+    for (NSNumber *usage in @[@(kHIDUsage_GD_Keyboard), @(kHIDUsage_GD_Mouse)]) {
+        NSDictionary *criteria = builtInDeviceMatching(kHIDPage_GenericDesktop, usage.unsignedIntValue);
+        assert(([criteria isEqual:@{@"DeviceUsagePage": @1, @"DeviceUsage": usage,
+                                    @"IOPropertyMatch": @{@"Built-In": @YES}}]));
+        // Read-only registry query, nothing is opened: whatever is attached to this Mac, only built-in devices match.
+        NSMutableDictionary *matching = [CFBridgingRelease(IOServiceMatching(kIOHIDDeviceKey)) mutableCopy];
+        [matching addEntriesFromDictionary:criteria];
+        io_iterator_t devices = 0;
+        assert(IOServiceGetMatchingServices(kIOMainPortDefault, (__bridge_retained CFDictionaryRef)matching, &devices)
+               == KERN_SUCCESS);
+        NSUInteger matched = 0;
+        for (io_service_t device; (device = IOIteratorNext(devices)); IOObjectRelease(device)) {
+            matched++;
+            id builtIn = CFBridgingRelease(IORegistryEntryCreateCFProperty(device, CFSTR(kIOHIDBuiltInKey), NULL, 0));
+            assert([builtIn isEqual:@YES]);
+            // Never an external (USB or Bluetooth) or virtual device such as Karabiner's.
+            id transport = CFBridgingRelease(IORegistryEntryCreateCFProperty(device, CFSTR(kIOHIDTransportKey), NULL, 0));
+            assert(!transport || ![external containsObject:transport]);
+            assert(!IOObjectConformsTo(device, "IOHIDUserDevice"));
+        }
+        IOObjectRelease(devices);
+        assert(!macBook || matched > 0);
+    }
+}
+
+static void touchTrackpad(IOReturn result) {
+    static uint8_t frame[1759] = {2};
+    trackpadReport(NULL, result, NULL, kIOHIDReportTypeInput, 2, frame, sizeof(frame));
+}
+
+static void testTrackpadActivity(void) {
+    BacklightFixture *client = fixture();
+    gKbd = client.currentID;
+    gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_resume(gTimer);
+    gTimeout = 10;
+    gLevel = 0.625;
+    gAmbientEnabled = YES;
+    gDisplay = client;
+    client.lux = @0;
+    gTrackpadWakes = YES;
+    endSession();
+    NSUInteger previousDisplays = displayReads, previousSessions = sessionReads;
+    touchTrackpad(kIOReturnSuccess);
+    assert(gSession && gLit && client.writes.count == 1);
+    assert([client.writes.lastObject[@"level"] floatValue] == gLevel);
+    // A stream of frames only moves the deadline: no writes and no display or session queries.
+    for (int i = 0; i < 1000; i++) {
+        gLastKey = 123;
+        touchTrackpad(kIOReturnSuccess);
+        assert(gLastKey > 123);
+    }
+    assert(client.writes.count == 1);
+    assert(displayReads == previousDisplays && sessionReads == previousSessions);
+
+    // Failed reports, the setting turned off and display sleep do nothing.
+    endSession();
+    NSUInteger writes = client.writes.count;
+    touchTrackpad(kIOReturnError);
+    gTrackpadWakes = NO;
+    touchTrackpad(kIOReturnSuccess);
+    gTrackpadWakes = YES;
+    gDisplayAsleep = YES;
+    touchTrackpad(kIOReturnSuccess);
+    gDisplayAsleep = NO;
+    assert(!gSession && !gLit && client.writes.count == writes);
+
+    // Like a key press: a touch lights the keyboard on the lock screen, and a bright room keeps it dark.
+    screenLockChanged(NULL, NULL, CFSTR("com.apple.screenIsLocked"), NULL, NULL);
+    assert(!gSession && !gLit);
+    touchTrackpad(kIOReturnSuccess);
+    assert(gSession && gLit && [client.writes.lastObject[@"level"] floatValue] == gLevel);
+    screenLockChanged(NULL, NULL, CFSTR("com.apple.screenIsUnlocked"), NULL, NULL);
+    endSession();
+    client.lux = @100;
+    touchTrackpad(kIOReturnSuccess);
+    assert(gSession && !gLit);
+    endSession();
+    gDisplay = nil;
+    dispatch_source_cancel(gTimer);
+    gTimer = nil;
+}
+
+static void testTrackpadPreference(void) {
+    BacklightFixture *client = fixture();
+    gKbd = client.currentID;
+    testPreferences = [NSMutableDictionary new];
+    NSUInteger creates = hidCreates;
+    for (id value in @[[NSNull null], @YES, @NO, @1, @0, @"no"]) {
+        [testPreferences removeAllObjects];
+        if (value != NSNull.null) testPreferences[@"TrackpadWakesLight"] = value;
+        loadSettings();
+        assert(gTrackpadWakes == ([value isKindOfClass:NSNumber.class] ? [value boolValue] : YES));
+    }
+    // Switching it neither previews the light nor restarts the session, and before start() nothing is opened.
+    testPreferences[@"Level"] = @0.5;
+    loadSettings();
+    gLastKey = 123;
+    for (NSNumber *on in @[@NO, @YES]) {
+        testPreferences[@"TrackpadWakesLight"] = on;
+        settingsChanged(NULL, NULL, NULL, NULL, NULL);
+        assert(gTrackpadWakes == on.boolValue && client.writes.count == 0 && gLastKey == 123);
+    }
+    assert(hidCreates == creates && !gTrackpadHID);
+}
+
+static void testTrackpadListener(void) {
+    BacklightFixture *client = fixture();
+    gKbd = client.currentID;
+    testPreferences = [NSMutableDictionary new];
+    testPreferences[@"Level"] = @0.5;
+    loadSettings();
+    hidCreates = hidOpens = hidCloses = hidSchedules = hidUnschedules = 0;
+    hidOpenOptions = ~0u;
+    gInputStarted = YES;
+    updateTrackpadListener();
+    assert(gTrackpadWakes && gTrackpadHID && hidCreates == 1 && hidSchedules == 1 && hidOpens == 1);
+    assert(hidOpenOptions == kIOHIDOptionsTypeNone);  // shared with macOS, never seized
+    assert(hidReportCallback == trackpadReport);
+    assert([hidMatching isEqual:builtInDeviceMatching(kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse)]);
+    updateTrackpadListener();
+    assert(hidCreates == 1 && hidOpens == 1);
+    testPreferences[@"TrackpadWakesLight"] = @NO;
+    settingsChanged(NULL, NULL, NULL, NULL, NULL);
+    assert(!gTrackpadHID && hidCloses == 1 && hidUnschedules == 1);
+    settingsChanged(NULL, NULL, NULL, NULL, NULL);
+    assert(hidCloses == 1);
+    testPreferences[@"TrackpadWakesLight"] = @YES;
+    settingsChanged(NULL, NULL, NULL, NULL, NULL);
+    assert(gTrackpadHID && hidCreates == 2 && hidOpens == 2);
+    assert(client.writes.count == 0);  // switching the listener never touches the light
+    gTrackpadWakes = NO;
+    updateTrackpadListener();
+    assert(!gTrackpadHID && hidCloses == 2);
+    gInputStarted = NO;
+    gTrackpadWakes = YES;
+}
+
+static void testTrackpadInputStart(void) {
+    BacklightFixture *client = fixture();
+    gKbd = client.currentID;
+    testPreferences = [NSMutableDictionary new];
+    testPreferences[@"Level"] = @0.5;
+    loadSettings();
+    hidCreates = hidOpens = hidCloses = 0;
+    gInputStarted = NO;
+    // With the setting on, start() opens the trackpad listener at once.
+    startTrackpadInput();
+    assert(gInputStarted && gTrackpadHID && hidCreates == 1 && hidOpens == 1);
+    gTrackpadWakes = NO;
+    updateTrackpadListener();
+    assert(!gTrackpadHID && hidCloses == 1);
+
+    // With it off nothing is opened, but turning it on afterwards does open the listener.
+    gInputStarted = NO;
+    testPreferences[@"TrackpadWakesLight"] = @NO;
+    loadSettings();
+    startTrackpadInput();
+    assert(gInputStarted && !gTrackpadHID && hidCreates == 1);
+    testPreferences[@"TrackpadWakesLight"] = @YES;
+    settingsChanged(NULL, NULL, NULL, NULL, NULL);
+    assert(gTrackpadHID && hidCreates == 2 && hidOpens == 2);
+    assert(client.writes.count == 0);
+    gTrackpadWakes = NO;
+    updateTrackpadListener();
+    assert(!gTrackpadHID);
+    gInputStarted = NO;
+    gTrackpadWakes = YES;
+}
+
 static void testLockTyping(void) {
     BacklightFixture *client = fixture();
     gKbd = client.currentID;
@@ -855,6 +1073,11 @@ int main(void) {
         testLiveState();
         testKeyActivityCost();
         testHIDKeyRelease();
+        testBuiltInMatching();
+        testTrackpadActivity();
+        testTrackpadPreference();
+        testTrackpadListener();
+        testTrackpadInputStart();
         testLockTyping();
         testSleepAndLock();
         testRetry();
@@ -864,6 +1087,8 @@ int main(void) {
         testTransitions();
         puts("Passed level checks: classification, ramp coalescing, saved manual levels, automatic restore "
              "and window preview in either notification order, plus sleep/lock session end and wake typing.");
+        puts("Passed input checks: built-in-only matching, trackpad frames, trackpad setting, listener switching "
+             "and listener start.");
         puts("Passed backlight checks: system wake, display wake, ID recovery, notification recovery "
              "and bounded retry.");
     }
